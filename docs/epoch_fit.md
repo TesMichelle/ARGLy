@@ -215,6 +215,32 @@ inside the bounds. Probability bounds default to `[1e-6,1-1e-6]` to avoid starti
 with exactly zero posterior mass for a class of colourings. Explicit 0/1 endpoints
 are supported, but EM can get stuck with zero posterior weights there.
 
+## Truncate the tree below the migration search range
+
+Pass `--time-bounds LO,HI --truncate-below-time-bound` to omit the likelihood
+and sufficient statistics at times `t <= LO`. `LO` must be positive. For
+example, `--time-bounds 500,2000 --truncate-below-time-bound` retains the
+genealogy above 500 generations. Coalescences exactly at 500 are omitted, in
+accord with the epoch convention `(left,right]` for the retained interval.
+The topology below the cutoff is still read once to determine which lineages
+are present at the cutoff; the epoch cache stores no time rows below it.
+
+Without this flag, the cache already stores scenario prefixes only around the
+allowed migration times, but it still stores scenario step counts down to
+time zero, recomputes the scenario-zero likelihood tail on every size update,
+and includes that tail in the base-population `E,C` used to estimate N. The
+flag removes these contributions. Base epochs wholly below `LO` have zero
+`E,C`, keep their initial size, and are reported as `no_information`; an epoch
+crossing `LO` is estimated from its retained part only. Raw epoch diagnostics
+also exclude times at or below `LO`. Automatic count-balanced boundaries use
+only coalescences above `LO`; expected-balanced boundaries are currently
+unavailable with this flag.
+
+For a fixed size profile, the discarded tail is constant in `T_adm,p`, so in
+the ordinary summed-tree objective it does not change their maximizer. When
+`Nbase(t)` is estimated, the result is a different objective: sizes below
+`LO` are no longer fitted. Absolute likelihood values from truncated and full runs should not be compared.
+
 ## Two cache levels
 
 1. Each selected tree has a common descending array of boundaries: internal node

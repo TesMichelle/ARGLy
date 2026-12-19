@@ -66,6 +66,14 @@ first split time, migration probability, second split proportion, first split
 proportion, and the base, ghost, and outgroup population sizes. Without
 `--grid-*` options, ratio mode evaluates just these fixed values.
 
+Add `--truncate-below-migration` to report `log_base` and `log_ghost` for
+the part of each tree from its queried migration time to the root. The
+segment from the present to migration time is common to both origins, so
+`log_ratio` is unchanged. With `--grid-time`, every grid point uses its own
+migration time as the cutoff. The flag works with constant N and with
+piecewise-constant population profiles. It is specific to `--mode ratio`;
+ECME uses `--truncate-below-time-bound` with the fixed lower search bound.
+
 To use piecewise-constant population sizes, pass boundaries and sizes for
 base, ghost, or both populations:
 

@@ -225,7 +225,8 @@ namespace treellh
                 std::vector<std::vector<double>> = {});
             std::pair<DenseTensor3D, DenseTensor3D> compute_grid_ratio_fast(
                 const tsk_tree_t &, std::vector<double>, std::vector<double>,
-                std::vector<std::vector<double>>, tsk_id_t sample_id);
+                std::vector<std::vector<double>>, tsk_id_t sample_id,
+                bool truncate_below_migration = false);
 
             /**
              * @brief Устаревший прямой расчёт логарифма правдоподобия одного дерева.
@@ -250,13 +251,14 @@ namespace treellh
             // Log likelihoods for scenarios where sample_id originates from
             // the base population and from the ghost population, respectively.
             std::pair<double, double> compute_llh_ratio(
-                const tsk_tree_t&, std::span<const double> parameters, tsk_id_t sample_id);
+                const tsk_tree_t&, std::span<const double> parameters, tsk_id_t sample_id,
+                bool truncate_below_migration = false);
 
         private:
             DenseTensor3D compute_grid_fast_impl(
                 const tsk_tree_t &, std::vector<double>, std::vector<double>,
                 std::vector<std::vector<double>>, tsk_id_t,
-                DenseTensor3D* ghost_result);
+                DenseTensor3D* ghost_result, bool truncate_below_migration = false);
 
         public:
 

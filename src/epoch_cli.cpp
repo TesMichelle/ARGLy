@@ -80,6 +80,7 @@ void help() {
         "--fixed-ghost: keep supplied Nghost(t) fixed during fitting (default: estimate it)\n"
         "  Above split1, Nbase remains fixed at params Nbase.\n"
         "--time-bounds LO,HI --prob-bounds LO,HI --N-bounds LO,HI\n"
+        "--truncate-below-time-bound: ignore tree likelihood and N statistics at times <= LO\n"
         "  defaults: [0,split2) with outgroup, [0,split1) without; [0.000001,0.999999], [100,10000000]\n"
         "--iterations K (30) --restarts K (10 random starts per migration search)\n"
         "--threads K (automatic by default; 1 runs tree loops serially)\n"
@@ -118,6 +119,7 @@ int main(int argc,char** argv) {
         double kernel_bandwidth=0;size_t kernel_points=201;
         bool kernel_bandwidth_specified=false,kernel_points_specified=false;
         bool evaluate=false,has_time_bounds=false,fit_base=true,fit_base_requested=false,fixed_base_requested=false;
+        bool truncate_below_time_bound=false;
         bool separate_epochs_requested=false,epoch_boundaries_requested=false;
         bool base_epochs_requested=false,ghost_epochs_requested=false,balance_requested=false;
         bool base_boundaries_requested=false,ghost_boundaries_requested=false;
@@ -177,6 +179,7 @@ int main(int argc,char** argv) {
             else if(arg=="--outgroup-index")outgroup=std::stoi(value());
             else if(arg=="--cache-limit-mb")memory_limit=std::stod(value());
             else if(arg=="--time-bounds") {options.time_bounds=bounds();has_time_bounds=true;}
+            else if(arg=="--truncate-below-time-bound")truncate_below_time_bound=true;
             else if(arg=="--prob-bounds")options.probability_bounds=bounds();
             else if(arg=="--N-bounds") {auto b=bounds();options.min_size=b[0];options.max_size=b[1];}
             else if(arg=="--evaluate-only")evaluate=true;
@@ -184,6 +187,8 @@ int main(int argc,char** argv) {
         }
         if(p.size()!=9 || populations.empty())
             throw std::invalid_argument("require --params (9 values) and --sample-population");
+        if(truncate_below_time_bound && (!has_time_bounds || !(options.time_bounds[0]>0)))
+            throw std::invalid_argument("--truncate-below-time-bound requires --time-bounds LO,HI with LO > 0");
         if((!input.empty())==(sim_count!=0) || (!input.empty() && !path.empty()))
             throw std::invalid_argument("provide --input FILE or --prefix PREFIX --sim-count N");
         std::vector<std::string> inputs;
@@ -208,6 +213,8 @@ int main(int argc,char** argv) {
             throw std::invalid_argument("--epochs cannot be combined with separate population grids");
         if(shared_epochs && balance_requested)
             throw std::invalid_argument("--epoch-balance applies only to separate population grids");
+        if(truncate_below_time_bound && balance=="expected")
+            throw std::invalid_argument("truncation currently requires count-balanced or explicit epoch boundaries");
         if(fit_base_requested && fixed_base_requested)
             throw std::invalid_argument("--fit-base conflicts with --fixed-base");
         if((options.linear_rates && (options.movable_cuts || options.base_movable_cuts))
@@ -321,7 +328,8 @@ int main(int argc,char** argv) {
                     auto collect=[&](const tsk_treeseq_t& source) {
                         scanned+=source.num_trees;
                         for(const auto& [time,mass]:epochfit::raw_coalescence_counts(source,p[2]))
-                            combined[time]+=mass;
+                            if(!truncate_below_time_bound || time>options.time_bounds[0])
+                                combined[time]+=mass;
                     };
                     with_tree_sequence(inputs[i],collect);
                 }
@@ -352,11 +360,13 @@ int main(int argc,char** argv) {
             with_tree_sequence(inputs[i],[&](const tsk_treeseq_t& next) {
                 if(i==0)pooled.emplace(next,p,populations,admixed,outgroup,epochs,
                     file_tree_limit(i),memory_limit,progress(i),ghost_boundaries,
-                    base_epochs,base_boundaries,options.time_bounds,even_tree_indices);
+                    base_epochs,base_boundaries,options.time_bounds,even_tree_indices,
+                    truncate_below_time_bound);
                 else pooled->append(next,p,populations,admixed,outgroup,
                     file_tree_limit(i),memory_limit,progress(i),even_tree_indices);
                 const auto part=epochfit::raw_epoch_statistics(
-                    next,pooled->base_boundaries(),pooled->boundaries());
+                    next,pooled->base_boundaries(),pooled->boundaries(),
+                    truncate_below_time_bound?options.time_bounds[0]:0.);
                 raw_tree_count+=next.num_trees;
                 if(i==0)raw_information=part;
                 else for(size_t q=0;q<2;++q)for(size_t e=0;e<raw_information[q].size();++e) {
@@ -410,8 +420,10 @@ int main(int argc,char** argv) {
             for(size_t e=0;e<sizes.size();++e) {
                 const double c=expected_counts[e];
                 const double sd=c>0?sizes[e]/std::sqrt(c):std::numeric_limits<double>::infinity();
-                const double mean_k=raw[e].lineage_time/
-                    (double(raw_tree_count)*(boundaries[e+1]-boundaries[e]));
+                const double effective_width=boundaries[e+1]
+                    -std::max(boundaries[e],truncate_below_time_bound?options.time_bounds[0]:0.);
+                const double mean_k=effective_width>0?raw[e].lineage_time/
+                    (double(raw_tree_count)*effective_width):0.;
                 std::cerr<<name<<'\t'<<e<<"\t("<<boundaries[e]<<','<<boundaries[e+1]
                     <<"]\t"<<raw[e].coalescences<<'\t'<<mean_k<<'\t'
                     <<raw[e].lineage_time<<'\t'<<raw[e].pair_time<<'\t'

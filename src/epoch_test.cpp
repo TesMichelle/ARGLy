@@ -472,6 +472,27 @@ int main(){try{
         close(bounded.expectation(time,0.2).log_likelihood,
             ensemble.expectation(time,0.2).log_likelihood);
     }
+    epochfit::Ensemble full_tail(ts,p,pops,0,1,4,0,0,{}, {},0,{}, {500,700});
+    epochfit::Ensemble cut_tail(ts,p,pops,0,1,4,0,0,{}, {},0,{}, {500,700},false,true);
+    full_tail.set_sizes(sizes);
+    cut_tail.set_sizes(sizes);
+    const double discarded=full_tail.evaluate(500,0.2)-cut_tail.evaluate(500,0.2);
+    require(cut_tail.bytes()<full_tail.bytes(),"truncation did not shrink the epoch cache");
+    for(double time:{500.,600.,700.})for(double probability:{0.2,0.8}) {
+        close(full_tail.evaluate(time,probability)-cut_tail.evaluate(time,probability),discarded);
+        const auto evidence=cut_tail.expectation(time,probability);
+        close(evidence.log_likelihood,cut_tail.evaluate(time,probability));
+        close(evidence.base_exposure[0],0);
+        close(evidence.base_coalescences[0],0);
+    }
+    cut_tail.set_sizes({20000.,10000.,10000.,10000.},sizes);
+    close(cut_tail.evaluate(600,0.2),full_tail.evaluate(600,0.2)-discarded);
+    epochfit::Ensemble event_full(ts,p,pops,0,1,4,0,0,{}, {},0,{}, {700,900});
+    epochfit::Ensemble event_cut(ts,p,pops,0,1,4,0,0,{}, {},0,{}, {700,900},false,true);
+    event_full.set_sizes(sizes);
+    event_cut.set_sizes(sizes);
+    const double event_discarded=event_full.evaluate(700,0.2)-event_cut.evaluate(700,0.2);
+    close(event_full.evaluate(800,0.8)-event_cut.evaluate(800,0.8),event_discarded);
     bool outside_bounds=false;
     try {bounded.evaluate(701,0.2);}catch(const std::invalid_argument&){outside_bounds=true;}
     require(outside_bounds,"bounded prefix cache accepted a time outside its range");

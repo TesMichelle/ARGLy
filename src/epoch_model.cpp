@@ -223,7 +223,7 @@ std::vector<double> coalescences_per_epoch(
 
 std::array<std::vector<RawEpochStatistics>,2> raw_epoch_statistics(
     const tsk_treeseq_t& ts, const std::vector<double>& base_boundaries,
-    const std::vector<double>& ghost_boundaries) {
+    const std::vector<double>& ghost_boundaries, double lower_time) {
     const std::array<const std::vector<double>*,2> grids{&base_boundaries,&ghost_boundaries};
     std::array<std::vector<RawEpochStatistics>,2> result;
     for(size_t q=0;q<2;++q) {
@@ -236,11 +236,13 @@ std::array<std::vector<RawEpochStatistics>,2> raw_epoch_statistics(
         result[q].resize(bounds.size()-1);
     }
     const double upper=std::max(base_boundaries.back(),ghost_boundaries.back());
+    if(!std::isfinite(lower_time) || lower_time<0 || lower_time>=upper)
+        throw std::invalid_argument("raw epoch statistics need a lower time below the upper boundary");
     auto add_span=[&](double left,double right,int lineages) {
         if(lineages<0)throw std::invalid_argument("negative raw lineage count");
         for(size_t q=0;q<2;++q) {
             const auto& bounds=*grids[q];
-            double start=std::max(0.,left),end=std::min(right,bounds.back());
+            double start=std::max(lower_time,left),end=std::min(right,bounds.back());
             while(start<end) {
                 const size_t e=std::upper_bound(bounds.begin(),bounds.end(),start)-bounds.begin()-1;
                 const double stop=std::min(end,bounds[e+1]);
@@ -279,7 +281,7 @@ std::array<std::vector<RawEpochStatistics>,2> raw_epoch_statistics(
         for(const auto& event:events) {
             if(event.time>upper)break;
             add_span(previous,event.time,lineages);
-            if(event.coalescence && event.time>0)for(size_t q=0;q<2;++q) {
+            if(event.coalescence && event.time>lower_time)for(size_t q=0;q<2;++q) {
                 const auto& bounds=*grids[q];
                 const auto found=std::lower_bound(bounds.begin()+1,bounds.end(),event.time);
                 if(found!=bounds.end())
@@ -300,7 +302,7 @@ Ensemble::Ensemble(const tsk_treeseq_t& ts, const std::vector<double>& p,
     const std::function<void(size_t,size_t,size_t)>& progress,
     const std::vector<double>& epoch_boundaries,
     size_t base_epoch_count, const std::vector<double>& base_epoch_boundaries,
-    std::array<double,2> time_bounds,bool even_tree_indices)
+    std::array<double,2> time_bounds,bool even_tree_indices,bool truncate_below_time_bound)
     : base_size_(p.at(6)), split2_(p.at(1)), split1_(p.at(2)) {
     if (p.size()!=9 || !epoch_count || epoch_count>100000 || admixed==outgroup
         || !(base_size_>0) || !(p[7]>0) || !(split1_>0))
@@ -327,6 +329,7 @@ Ensemble::Ensemble(const tsk_treeseq_t& ts, const std::vector<double>& p,
     base_boundaries_=base_epoch_boundaries.empty() && base_epoch_count==epoch_count
         ?boundaries_:make_boundaries(base_epoch_count,base_epoch_boundaries);
     time_bounds_=time_bounds;
+    truncate_below_time_bound_=truncate_below_time_bound;
     admixed_index_=admixed;
     outgroup_index_=outgroup;
     resident_bytes_=sizeof(*this)+(boundaries_.capacity()+base_boundaries_.capacity())*sizeof(double);
@@ -360,6 +363,8 @@ void Ensemble::append(const tsk_treeseq_t& ts,const std::vector<double>& p,
         || time_bounds_[0]<0 || time_bounds_[0]>time_bounds_[1]
         || time_bounds_[1]>=migration_limit())
         throw std::invalid_argument("invalid migration-time bounds for epoch cache");
+    if(truncate_below_time_bound_ && !(time_bounds_[0]>0))
+        throw std::invalid_argument("truncation requires a positive lower migration-time bound");
     treellh::Scenario_Computer helper(ts,p,pops,admixed,outgroup);
     Guard guard(ts);
     size_t probe=0, visited=0;
@@ -420,7 +425,14 @@ void Ensemble::append(const tsk_treeseq_t& ts,const std::vector<double>& p,
         cache.times=boundaries_;
         cache.times.insert(cache.times.end(),base_boundaries_.begin(),base_boundaries_.end());
         if(has_outgroup_)cache.times.push_back(split2_);
-        for(auto id:nodes) if(ts.tables->nodes.time[id]>0 && ts.tables->nodes.time[id]<=split1_) cache.times.push_back(ts.tables->nodes.time[id]);
+        const double cutoff=truncate_below_time_bound_?time_bounds_[0]:0.;
+        for(auto id:nodes) if(ts.tables->nodes.time[id]>cutoff && ts.tables->nodes.time[id]<=split1_)
+            cache.times.push_back(ts.tables->nodes.time[id]);
+        if(truncate_below_time_bound_) {
+            cache.times.erase(std::remove_if(cache.times.begin(),cache.times.end(),
+                [&](double time){return time<cutoff;}),cache.times.end());
+            cache.times.push_back(cutoff);
+        }
         std::sort(cache.times.begin(),cache.times.end(),std::greater<double>());
         cache.times.erase(std::unique(cache.times.begin(),cache.times.end()),cache.times.end());
         cache.epochs.resize(cache.times.size());

@@ -50,7 +50,7 @@ struct RawEpochStatistics {
 };
 std::array<std::vector<RawEpochStatistics>,2> raw_epoch_statistics(
     const tsk_treeseq_t& trees, const std::vector<double>& base_boundaries,
-    const std::vector<double>& ghost_boundaries);
+    const std::vector<double>& ghost_boundaries, double lower_time = 0);
 struct Step {
     std::array<int, 2> lineages{};
     std::array<unsigned, 2> coalescences{};
@@ -63,7 +63,7 @@ struct TreeCache {
     unsigned count_bytes = 1;
     std::vector<double> prefix; // Only rows reachable by the migration-time bounds.
     size_t prefix_first = 0, prefix_last = 0; // Inclusive row indices.
-    double tail_prefix = 0; // Scenario-zero prefix at time zero.
+    double tail_prefix = 0; // Scenario-zero prefix at the lower retained time.
     size_t scenarios = 0;
     size_t cursor = 0;
     double root_log_likelihood = 0;
@@ -81,7 +81,7 @@ public:
         const std::vector<double>& epoch_boundaries = {},
         size_t base_epochs = 0, const std::vector<double>& base_epoch_boundaries = {},
         std::array<double,2> time_bounds = {0, std::numeric_limits<double>::infinity()},
-        bool even_tree_indices = false);
+        bool even_tree_indices = false, bool truncate_below_time_bound = false);
     // Append independently selected trees; call set_sizes again before evaluating.
     void append(const tsk_treeseq_t&, const std::vector<double>&,
         const std::vector<int>& populations, int admixed, int outgroup,
@@ -134,6 +134,7 @@ private:
     int admixed_index_ = 0, outgroup_index_ = 1;
     bool has_outgroup_ = false;
     bool linear_rates_ = false;
+    bool truncate_below_time_bound_ = false;
     bool split_base_ = false, split_ghost_ = false;
     void set_profile(const std::vector<double>& base_left,const std::vector<double>& base_right,
         const std::vector<double>& ghost_left,const std::vector<double>& ghost_right,

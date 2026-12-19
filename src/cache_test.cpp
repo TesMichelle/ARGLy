@@ -81,6 +81,11 @@ int main() {
                     int ret;
                     for (ret = tsk_tree_first(&tree); ret == TSK_TREE_OK; ret = tsk_tree_next(&tree)) {
                         const auto parts = direct.compute_llh_ratio(tree, p, 0);
+                        const auto trimmed = direct.compute_llh_ratio(tree, p, 0, true);
+                        if (std::isfinite(parts.first) && std::isfinite(parts.second)) {
+                            close(parts.first-trimmed.first, parts.second-trimmed.second);
+                            close(parts.first-parts.second, trimmed.first-trimmed.second);
+                        }
                         if (std::abs(cached[i] - logsum(parts.first, parts.second)) > 1e-9)
                             std::cerr << "direct mismatch tree=" << i << " t=" << time << " p=" << probability << " N=" << n << '\n';
                         close(cached[i], logsum(parts.first, parts.second));
@@ -122,6 +127,8 @@ int main() {
             for (tsk_id_t sample : {tsk_id_t{0}, tsk_id_t{2}}) {
                 auto [base, ghost] = direct.compute_grid_ratio_fast(
                     tree, times, probabilities, sizes, sample);
+                auto [trimmed_base, trimmed_ghost] = direct.compute_grid_ratio_fast(
+                    tree, times, probabilities, sizes, sample, true);
                 auto [ascending_base, ascending_ghost] = direct.compute_grid_ratio_fast(
                     tree, {250,501,900}, probabilities, sizes, sample);
                 for (size_t t = 0; t < times.size(); ++t)
@@ -133,8 +140,18 @@ int main() {
                             reference[0] = times[t]; reference[3] = probabilities[q];
                             reference[6] = sizes[0][n]; reference[7] = sizes[1][n];
                             const auto scalar = direct.compute_llh_ratio(tree, reference, sample);
+                            const auto trimmed_scalar = direct.compute_llh_ratio(
+                                tree, reference, sample, true);
                             close(base(t,n,q), scalar.first);
                             close(ghost(t,n,q), scalar.second);
+                            close(trimmed_base(t,n,q), trimmed_scalar.first);
+                            close(trimmed_ghost(t,n,q), trimmed_scalar.second);
+                            if(std::isfinite(scalar.first) && std::isfinite(scalar.second)) {
+                                close(scalar.first-trimmed_scalar.first,
+                                    scalar.second-trimmed_scalar.second);
+                                close(scalar.first-scalar.second,
+                                    trimmed_scalar.first-trimmed_scalar.second);
+                            }
                             close(logsum(base(t,n,q), ghost(t,n,q)), all_grid(t,n,q));
                         }
             }

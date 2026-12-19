@@ -723,7 +723,7 @@ DenseTensor3D Scenario_Computer::compute_grid_fast(
 std::pair<DenseTensor3D, DenseTensor3D> Scenario_Computer::compute_grid_ratio_fast(
         const tsk_tree_t& tree, std::vector<double> migration_time,
         std::vector<double> migration_prob, std::vector<std::vector<double>> N,
-        tsk_id_t sample_id)
+        tsk_id_t sample_id, bool truncate_below_migration)
     {
         if (tsk_tree_get_num_roots(&tree) != 1)
             throw std::invalid_argument("compute_grid_ratio_fast requires a single-root tree");
@@ -733,7 +733,8 @@ std::pair<DenseTensor3D, DenseTensor3D> Scenario_Computer::compute_grid_ratio_fa
             throw std::invalid_argument("sample_id must be a sample in the tree");
         DenseTensor3D ghost;
         auto base = compute_grid_fast_impl(tree, std::move(migration_time),
-            std::move(migration_prob), std::move(N), sample_id, &ghost);
+            std::move(migration_prob), std::move(N), sample_id, &ghost,
+            truncate_below_migration);
         return {std::move(base), std::move(ghost)};
     }
 
@@ -742,7 +743,7 @@ DenseTensor3D Scenario_Computer::compute_grid_fast_impl(
         std::vector<double> migration_time,
         std::vector<double> migration_prob,
         std::vector<std::vector<double>> N,
-        tsk_id_t sample_id, DenseTensor3D* ghost_result
+        tsk_id_t sample_id, DenseTensor3D* ghost_result, bool truncate_below_migration
     ) 
     {
         if (migration_time.empty())
@@ -918,42 +919,45 @@ DenseTensor3D Scenario_Computer::compute_grid_fast_impl(
         uint64_t scenario = 0;
         set_scenario(tree, scenario);
         populations = {base_pop_index_}; 
-        smart_llh_to_nodes(
-            split_1_time_, split_2_time_, populations, sc_lineages_num_, 
-            no_structure_llh, no_structure_lineage_num, inv_2N, log_inv_2N,
-            llh_step_buffer, N_grid_size
-        );
-        lineages_num = { 
-                sc_lineages_num_[0] - lower_split_2_out_linages_num_
-            };
-        smart_llh_to_nodes(
-            split_2_time_, 0, populations, lineages_num, 
-            no_structure_llh, no_structure_lineage_num, inv_2N, log_inv_2N,
-            llh_step_buffer, N_grid_size
-        );
-
-        for (size_t n_i = 0; n_i < N_grid_size; ++n_i)
+        if (!truncate_below_migration)
         {
-            size_t min_llh_i = 0;
-            for (size_t i = 0; i < time_ordered_tree_nodes_ids_.size(); ++i)
+            smart_llh_to_nodes(
+                split_1_time_, split_2_time_, populations, sc_lineages_num_,
+                no_structure_llh, no_structure_lineage_num, inv_2N, log_inv_2N,
+                llh_step_buffer, N_grid_size
+            );
+            lineages_num = {
+                    sc_lineages_num_[0] - lower_split_2_out_linages_num_
+                };
+            smart_llh_to_nodes(
+                split_2_time_, 0, populations, lineages_num,
+                no_structure_llh, no_structure_lineage_num, inv_2N, log_inv_2N,
+                llh_step_buffer, N_grid_size
+            );
+
+            for (size_t n_i = 0; n_i < N_grid_size; ++n_i)
             {
-                const tsk_id_t node_id = time_ordered_tree_nodes_ids_[i];
-                const tsk_id_t min_node_id = time_ordered_tree_nodes_ids_[min_llh_i];
-                if (no_structure_llh(node_id, n_i) != 0)
+                size_t min_llh_i = 0;
+                for (size_t i = 0; i < time_ordered_tree_nodes_ids_.size(); ++i)
                 {
-                    if (no_structure_llh(node_id, n_i) < no_structure_llh(min_node_id, n_i))
-                        min_llh_i = i;
+                    const tsk_id_t node_id = time_ordered_tree_nodes_ids_[i];
+                    const tsk_id_t min_node_id = time_ordered_tree_nodes_ids_[min_llh_i];
+                    if (no_structure_llh(node_id, n_i) != 0)
+                    {
+                        if (no_structure_llh(node_id, n_i) < no_structure_llh(min_node_id, n_i))
+                            min_llh_i = i;
+                    }
                 }
-            }
 
-            double A = no_structure_llh(time_ordered_tree_nodes_ids_[min_llh_i], n_i);
+                double A = no_structure_llh(time_ordered_tree_nodes_ids_[min_llh_i], n_i);
 
-            for (size_t i = min_llh_i + 1; i-- > 0;)
-            {
-                const tsk_id_t node_id = time_ordered_tree_nodes_ids_[i];
-                no_structure_llh(node_id, n_i) = - (
-                    no_structure_llh(node_id, n_i) - A
-                );
+                for (size_t i = min_llh_i + 1; i-- > 0;)
+                {
+                    const tsk_id_t node_id = time_ordered_tree_nodes_ids_[i];
+                    no_structure_llh(node_id, n_i) = - (
+                        no_structure_llh(node_id, n_i) - A
+                    );
+                }
             }
         }
 
@@ -1053,7 +1057,8 @@ DenseTensor3D Scenario_Computer::compute_grid_fast_impl(
                         {
                             for (size_t j = 0; j < migration_prob.size(); ++j)
                             {
-                                const double all = llh_root[n_i] + no_structure_llh(node_id, n_i);
+                                const double all = llh_root[n_i]
+                                    + (truncate_below_migration ? 0 : no_structure_llh(node_id, n_i));
                                 if (ghost_result && sample_bit >= 0)
                                 {
                                     result(i, n_i, j) = all + log_no_migration_prob[j];
@@ -1128,18 +1133,18 @@ DenseTensor3D Scenario_Computer::compute_grid_fast_impl(
                     }
                     if (sc_i == abacaba.size() - 1)
                     {
-                        llh_step_r = (
-                            -lineages_num_total * (lineages_num_total - 1) / 2. * inv_2N(base_pop_index_, n_i)
-                            * (t - nodes_[node_id].time) // current_time = start_time if no coalescence obtained.
-                        );
+                        if (!truncate_below_migration)
+                            llh_step_r = (
+                                -lineages_num_total * (lineages_num_total - 1) / 2. * inv_2N(base_pop_index_, n_i)
+                                * (t - nodes_[node_id].time) // current_time = start_time if no coalescence obtained.
+                            );
                         for (size_t j = 0; j < migration_prob.size(); ++j)
                         {
                             result(i, n_i, j) = llh_root[n_i] + result(i, n_i, j)
-                                + no_structure_llh(node_id, n_i)
-                                + llh_step_r;
+                                + (truncate_below_migration ? 0 : no_structure_llh(node_id, n_i) + llh_step_r);
                             if (ghost_result)
                                 ghost(i, n_i, j) = llh_root[n_i] + ghost(i, n_i, j)
-                                    + no_structure_llh(node_id, n_i) + llh_step_r;
+                                    + (truncate_below_migration ? 0 : no_structure_llh(node_id, n_i) + llh_step_r);
                         }
                     }
                 }
@@ -1288,7 +1293,8 @@ DenseTensor3D Scenario_Computer::compute_grid_fast_impl(
     }
 
     std::pair<double, double> Scenario_Computer::compute_llh_ratio(
-        const tsk_tree_t& tree, std::span<const double> parameters, tsk_id_t sample_id)
+        const tsk_tree_t& tree, std::span<const double> parameters, tsk_id_t sample_id,
+        bool truncate_below_migration)
     {
         if (parameters.size() != 9)
             throw std::invalid_argument("compute_llh_ratio requires nine parameters");
@@ -1381,12 +1387,15 @@ DenseTensor3D Scenario_Computer::compute_grid_fast_impl(
             if (total_lineages == -1)
                 total_lineages = lineages[0] + lineages[1];
         }
-        populations = {base_pop_index_};
-        int tail_lineages[] = {total_lineages};
-        // A coalescence exactly at migration time belongs to the common tail.
-        // The last scenario may have left that node coloured ghost.
-        set_scenario(tree, 0);
-        common += smart_llh(migration_time_, 0, populations, tail_lineages);
+        if (!truncate_below_migration)
+        {
+            populations = {base_pop_index_};
+            int tail_lineages[] = {total_lineages};
+            // A coalescence exactly at migration time belongs to the common tail.
+            // The last scenario may have left that node coloured ghost.
+            set_scenario(tree, 0);
+            common += smart_llh(migration_time_, 0, populations, tail_lineages);
+        }
         return {common + sums[0], common + sums[1]};
     }
 

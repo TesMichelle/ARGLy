@@ -64,6 +64,7 @@ struct Config {
     std::string queries;
     bool estimate_only = false;
     bool per_tree = false;
+    bool truncate_below_migration = false;
     double cache_limit_mb = 0;
     std::array<std::vector<double>, 4> fit_axes;
     size_t fit_maxeval = 250;
@@ -136,6 +137,7 @@ void print_usage(const char *program)
         << "  ratio: --base-boundaries/--base-sizes and --ghost-boundaries/--ghost-sizes set N(t) profiles\n"
         << "  profile boundaries run from 0 to split1; sizes correspond to (left,right] epochs\n"
         << "  ratio profiles support --grid-time/--grid-prob, but not --grid-N-*\n"
+        << "  ratio: --truncate-below-migration omits the common tree segment from each migration time to the present\n"
         << "  --tree-num K: fit/cached sample K evenly spaced genomic positions (unique trees); grid samples approximately K along the sequence\n"
         << "  --text-output writes grid as whitespace text instead of raw doubles\n";
     std::cerr
@@ -291,6 +293,8 @@ Config parse_args(int argc, char **argv)
             cfg.estimate_only = true;
         } else if (arg == "--per-tree") {
             cfg.per_tree = true;
+        } else if (arg == "--truncate-below-migration") {
+            cfg.truncate_below_migration = true;
         } else if (arg == "--cache-limit-mb") {
             cfg.cache_limit_mb = std::stod(require_value(i, argc, argv));
         } else if (arg == "--fit-time") {
@@ -357,6 +361,8 @@ Config parse_args(int argc, char **argv)
         throw std::runtime_error("--cache-limit-mb must be finite and nonnegative");
     if (cfg.mode != "cached" && (!cfg.queries.empty() || cfg.per_tree))
         throw std::runtime_error("--queries and --per-tree require --mode cached");
+    if (cfg.truncate_below_migration && cfg.mode != "ratio")
+        throw std::runtime_error("--truncate-below-migration requires --mode ratio");
     if (cfg.mode != "cached" && !fitting && (cfg.estimate_only || cfg.cache_limit_mb != 0))
         throw std::runtime_error("cache options require cached or fit mode");
     if (fitting) {
@@ -638,7 +644,7 @@ void compute_ratio_file(const Config &cfg, const std::string &input, std::ostrea
                         parameters[0] = cfg.grid_time[t];
                         parameters[3] = cfg.grid_prob[q];
                         const auto [log_base, log_ghost] = computer.compute_llh_ratio(
-                            tree, parameters, cfg.sample_id);
+                            tree, parameters, cfg.sample_id, cfg.truncate_below_migration);
                         const double log_ratio = std::isinf(log_base) && log_base < 0
                             && std::isinf(log_ghost) && log_ghost < 0
                             ? std::numeric_limits<double>::quiet_NaN() : log_base-log_ghost;
@@ -651,7 +657,8 @@ void compute_ratio_file(const Config &cfg, const std::string &input, std::ostrea
                 continue;
             }
             auto [base, ghost] = computer.compute_grid_ratio_fast(
-                tree, cfg.grid_time, cfg.grid_prob, cfg.grid_N, cfg.sample_id);
+                tree, cfg.grid_time, cfg.grid_prob, cfg.grid_N, cfg.sample_id,
+                cfg.truncate_below_migration);
             for (size_t t = 0; t < cfg.grid_time.size(); ++t)
                 for (size_t n = 0; n < n_grid_size; ++n)
                     for (size_t p = 0; p < cfg.grid_prob.size(); ++p) {
@@ -674,7 +681,7 @@ void compute_ratio_file(const Config &cfg, const std::string &input, std::ostrea
             continue;
         }
         const auto [log_base, log_ghost] = computer.compute_llh_ratio(
-            tree, cfg.parameters, cfg.sample_id);
+            tree, cfg.parameters, cfg.sample_id, cfg.truncate_below_migration);
         double log_ratio = log_base - log_ghost;
         if (std::isinf(log_base) && std::isinf(log_ghost)
             && log_base < 0 && log_ghost < 0) {
