@@ -37,6 +37,7 @@ size_t tree_storage_bytes(const TreeCache& tree) {
     return tree.times.capacity()*sizeof(double)
         + tree.epochs.capacity()*sizeof(std::array<size_t,2>)
         + tree.totals.capacity()*sizeof(std::array<unsigned,2>)
+        + tree.event_family.capacity()*sizeof(unsigned)
         + tree.ghost_steps.capacity()
         + tree.prefix.capacity()*sizeof(double);
 }
@@ -302,8 +303,11 @@ Ensemble::Ensemble(const tsk_treeseq_t& ts, const std::vector<double>& p,
     const std::function<void(size_t,size_t,size_t)>& progress,
     const std::vector<double>& epoch_boundaries,
     size_t base_epoch_count, const std::vector<double>& base_epoch_boundaries,
-    std::array<double,2> time_bounds,bool even_tree_indices,bool truncate_below_time_bound)
-    : base_size_(p.at(6)), split2_(p.at(1)), split1_(p.at(2)) {
+    std::array<double,2> time_bounds,bool even_tree_indices,bool truncate_below_time_bound,bool fast,double split_lower)
+    : base_size_(p.at(6)), split2_(p.at(1)), split1_(p.at(2)),
+      split_lower_(split_lower), current_split_(split1_) {
+    if(!std::isfinite(split_lower) || split_lower<0 || split_lower>split1_ || (split_lower && !fast))
+        throw std::invalid_argument("dynamic split requires --fast and positive ordered bounds");
     if (p.size()!=9 || !epoch_count || epoch_count>100000 || admixed==outgroup
         || !(base_size_>0) || !(p[7]>0) || !(split1_>0))
         throw std::invalid_argument("invalid epoch model parameters");
@@ -330,6 +334,7 @@ Ensemble::Ensemble(const tsk_treeseq_t& ts, const std::vector<double>& p,
         ?boundaries_:make_boundaries(base_epoch_count,base_epoch_boundaries);
     time_bounds_=time_bounds;
     truncate_below_time_bound_=truncate_below_time_bound;
+    fast_=fast;
     admixed_index_=admixed;
     outgroup_index_=outgroup;
     resident_bytes_=sizeof(*this)+(boundaries_.capacity()+base_boundaries_.capacity())*sizeof(double);
@@ -354,6 +359,7 @@ void Ensemble::append(const tsk_treeseq_t& ts,const std::vector<double>& p,
     for(size_t i=0;i<ns;++i) if(pops[samples[i]]==outgroup) {file_has_outgroup=true;break;}
     if(!trees_.empty() && file_has_outgroup!=has_outgroup_)
         throw std::invalid_argument("all input files must agree on outgroup sample presence");
+    if(fast_ && file_has_outgroup)throw std::invalid_argument("--fast requires admixed samples only");
     has_outgroup_=file_has_outgroup;
     if(has_outgroup_ && !(0<split2_ && split2_<split1_))
         throw std::invalid_argument("outgroup split2 must lie between 0 and split1");
@@ -420,12 +426,45 @@ void Ensemble::append(const tsk_treeseq_t& ts,const std::vector<double>& p,
             if(id==TSK_NULL || ts.tables->nodes.time[id]>=split2_) ++out_lines;
         }
         size_t bits=0; for(auto id:frontier) if(!fixed[id]) ++bits;
+        const double cutoff=truncate_below_time_bound_?time_bounds_[0]:0.;
+        if(moving_split()) {
+            // At HI each branch has one label. Descending through event e,
+            // the first child inherits the label, the second gets bits+e.
+            // Thus moving the frontier needs no tskit traversal.
+            cache.families=bits;
+            std::vector<unsigned> label(nn);
+            for(size_t i=0;i<bits;++i)label[frontier[i]]=i;
+            for(auto id:nodes) {
+                const double time=ts.tables->nodes.time[id];
+                if(time<=cutoff || time>split1_)continue;
+                auto left=tree.left_child[id];
+                label[left]=label[id];
+                label[tree.right_sib[left]]=bits+cache.event_family.size();
+                cache.event_family.push_back(label[id]);
+            }
+            bits=0;
+        } else if(fast_ && bits>=9) {
+            cache.families=bits;
+            std::vector<unsigned> family(nn);
+            for(size_t i=0;i<bits;++i) {
+                stack={frontier[i]};
+                while(!stack.empty()) {
+                    auto id=stack.back();stack.pop_back();
+                    family[id]=i;
+                    for(auto ch=tree.left_child[id];ch!=TSK_NULL;ch=tree.right_sib[ch])stack.push_back(ch);
+                }
+            }
+            for(auto id:nodes) {
+                double time=ts.tables->nodes.time[id];
+                if(time>cutoff && time<=split1_)cache.event_family.push_back(family[id]);
+            }
+            bits=0; // build only the all-base tail
+        }
         if(bits>=63 || bits>=std::numeric_limits<size_t>::digits) throw std::overflow_error("too many epoch colouring scenarios");
         cache.scenarios=size_t{1}<<bits;
         cache.times=boundaries_;
         cache.times.insert(cache.times.end(),base_boundaries_.begin(),base_boundaries_.end());
         if(has_outgroup_)cache.times.push_back(split2_);
-        const double cutoff=truncate_below_time_bound_?time_bounds_[0]:0.;
         for(auto id:nodes) if(ts.tables->nodes.time[id]>cutoff && ts.tables->nodes.time[id]<=split1_)
             cache.times.push_back(ts.tables->nodes.time[id]);
         if(truncate_below_time_bound_) {
@@ -454,7 +493,7 @@ void Ensemble::append(const tsk_treeseq_t& ts,const std::vector<double>& p,
         const size_t prefix_records=product(cache.scenarios,
             cache.prefix_last-cache.prefix_first+1);
         const size_t step_bytes=product(records,2*cache.count_bytes);
-        const size_t allocation=step_bytes+product(prefix_records,sizeof(double));
+        const size_t allocation=cache.event_family.capacity()*sizeof(unsigned)+step_bytes+product(prefix_records,sizeof(double));
         if(memory_limit_mb>0 && (static_cast<long double>(bytes())+allocation
             +cache.times.capacity()*sizeof(double)+cache.epochs.capacity()*sizeof(std::array<size_t,2>)
             +cache.totals.capacity()*sizeof(std::array<unsigned,2>)
@@ -479,7 +518,7 @@ void Ensemble::append(const tsk_treeseq_t& ts,const std::vector<double>& p,
             std::array<int,2> k{};
             size_t bit=0;
             for(auto id:frontier) {
-                int pop=fixed[id]?0:int((s>>bit++)&1); ++k[pop];
+                int pop=(cache.families || fixed[id])?0:int((s>>bit++)&1); ++k[pop];
                 stack={id};
                 while(!stack.empty()) {
                     auto v=stack.back(); stack.pop_back(); if(colour[v]==2) continue;
@@ -564,6 +603,8 @@ void Ensemble::set_profile(const std::vector<double>& base,const std::vector<dou
     const std::vector<double>& ghost,const std::vector<double>& ghost_right,
     const std::vector<double>& base_cuts,const std::vector<double>& ghost_cuts,
     bool linear,bool split_base,bool split_ghost) {
+    if(fast_ && (linear || split_base || split_ghost))
+        throw std::invalid_argument("--fast requires fixed epochs with constant sizes");
     if(base.size()+1!=base_boundaries_.size() || ghost.size()+1!=boundaries_.size()
         || base_right.size()!=base.size() || ghost_right.size()!=ghost.size())
         throw std::invalid_argument("wrong number of epoch sizes");
@@ -656,7 +697,32 @@ double Ensemble::score(TreeCache& tree,size_t s,size_t boundary,double t,double 
     if(p>0 && p<1) v+=k[0]*std::log1p(-p)+k[1]*std::log(p);
     return v;
 }
+void Ensemble::set_split(double split) {
+    if(!moving_split() || !(split>=split_lower_ && split<=split1_))
+        throw std::invalid_argument("split outside cached bounds");
+    current_split_=split;
+}
+
+// The likelihood can jump at events. Probe both sides of the nearest
+// breakpoints around the optimizer's best split, plus the feasible extremes.
+std::vector<double> Ensemble::split_candidates(double time) const {
+    const double lo=std::max(split_lower_,std::nextafter(time,split1_));
+    double younger=lo,older=split1_;
+    for(const auto& tree:trees_) {
+        auto it=std::lower_bound(tree.times.begin(),tree.times.end(),current_split_,std::greater<double>());
+        if(it!=tree.times.begin())older=std::min(older,*std::prev(it));
+        if(it!=tree.times.end())younger=std::max(younger,*it);
+    }
+    std::vector<double> points{lo,split1_,younger,older};
+    for(double v:{younger,older,split1_})
+        if(v>lo)points.push_back(std::nextafter(v,lo));
+    std::sort(points.begin(),points.end());
+    points.erase(std::unique(points.begin(),points.end()),points.end());
+    return points;
+}
 void Ensemble::validate_query(double t,double p) const {
+    if(moving_split() && !(t<current_split_))
+        throw std::invalid_argument("migration must be younger than the current split");
     if(!std::isfinite(t)||!std::isfinite(p)||t<0||t>=migration_limit()||p<0||p>1)
         throw std::invalid_argument("require 0 <= time < migration limit and 0 <= probability <= 1");
     if(t<time_bounds_[0] || t>time_bounds_[1])
@@ -668,10 +734,11 @@ double Ensemble::evaluate(double t,double p) {
     const double log_base=interior?std::log1p(-p):0;
     const double log_ghost=interior?std::log(p):0;
     std::vector<double> values(trees_.size());
-    for_trees(trees_,threads_,[](const TreeCache& tree){return tree.scenarios;},[&](size_t,size_t i) {
+    for_trees(trees_,threads_,[](const TreeCache& tree){return tree.families?size_t(4096):tree.scenarios;},[&](size_t,size_t i) {
         auto& tree=trees_[i];
         if(tree.impossible) {values[i]=neginf;return;}
         size_t b=locate(tree,t);
+        if(tree.families) {values[i]=compact_tree(tree,b,t,p,nullptr,1);return;}
         const size_t j=b-1;
         const bool exact=tree.times[b]==t;
         double inv[2]{},log_inv[2]{},integrated[2]{};
@@ -705,6 +772,7 @@ double Ensemble::evaluate(double t,double p) {
     return value;
 }
 std::vector<LikelihoodDerivatives> Ensemble::derivatives_by_tree(double t,double p) {
+    if(fast_)throw std::invalid_argument("this operation requires ordinary ECME without --fast");
     validate_query(t,p);
     if(!(t>0) || !(p>0 && p<1))
         throw std::invalid_argument("derivatives require 0 < time < migration limit and 0 < probability < 1");
@@ -764,11 +832,15 @@ Sufficient Ensemble::expectation(double t,double p) {
         if(linear_rates_ || split_ghost_)part.ghost_rates.resize(sizes_.size());
         if(linear_rates_ || split_base_)part.base_rates.resize(base_sizes_.size());
     }
-    for_trees(trees_,threads_,[](const TreeCache& tree){return tree.ghost_steps.size();},[&](size_t worker,size_t i) {
+    for_trees(trees_,threads_,[](const TreeCache& tree){return tree.families?size_t(4096):tree.ghost_steps.size();},[&](size_t worker,size_t i) {
         auto& result=partials[worker];
         auto& tree=trees_[i];
         if(tree.impossible) throw std::runtime_error("cannot fit an impossible tree");
         size_t b=locate(tree,t);
+        if(tree.families) {
+            result.log_likelihood+=compact_tree(tree,b,t,p,&result,1.);
+            return;
+        }
         std::vector<double> weights(tree.scenarios);
         double sum=neginf;
         for(size_t s=0;s<tree.scenarios;++s) { weights[s]=score(tree,s,b,t,p); sum=add(sum,weights[s]); }
@@ -858,6 +930,7 @@ Sufficient Ensemble::expectation(double t,double p) {
 }
 std::array<std::vector<KernelEstimate>,2> Ensemble::kernel_profile(
     double t,double p,double bandwidth,size_t points) {
+    if(fast_)throw std::invalid_argument("this operation requires ordinary ECME without --fast");
     validate_query(t,p);
     if(!std::isfinite(bandwidth) || !(bandwidth>0) || points<2 || points>1000000)
         throw std::invalid_argument("kernel profile needs positive bandwidth and 2..1000000 points");
@@ -954,6 +1027,7 @@ std::array<std::vector<KernelEstimate>,2> Ensemble::kernel_profile(
 }
 std::array<std::vector<std::pair<double,double>>,2>
 Ensemble::coalescence_masses(double t,double p) {
+    if(fast_)throw std::invalid_argument("this operation requires ordinary ECME without --fast");
     validate_query(t,p);
     std::map<double,std::array<double,2>> mass;
     for(auto& tree:trees_) {
@@ -987,5 +1061,8 @@ Ensemble::coalescence_masses(double t,double p) {
     return result;
 }
 size_t Ensemble::bytes() const { return resident_bytes_; }
+size_t Ensemble::compact_count() const {
+    return std::count_if(trees_.begin(),trees_.end(),[](const auto& t){return t.families!=0;});
+}
 size_t Ensemble::scenario_count() const { size_t n=0;for(const auto& t:trees_)n+=t.scenarios;return n; }
 }

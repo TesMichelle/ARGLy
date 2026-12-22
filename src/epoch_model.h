@@ -13,6 +13,7 @@ struct Parameters {
     std::vector<double> base_sizes; // Empty means fixed Nbase from --params.
     std::vector<double> ghost_right_sizes, base_right_sizes;
     std::vector<double> ghost_cuts, base_cuts; // Movable two-step mode only.
+    double split = 0; // Only fitted for a dynamic split cache.
 };
 struct RateEvidence {
     double left_exposure = 0, right_exposure = 0;
@@ -65,6 +66,10 @@ struct TreeCache {
     size_t prefix_first = 0, prefix_last = 0; // Inclusive row indices.
     double tail_prefix = 0; // Scenario-zero prefix at the lower retained time.
     size_t scenarios = 0;
+    // Compact mode keeps only scenario zero and the family of each event,
+    // in the same descending order as totals (including simultaneous events).
+    size_t families = 0;
+    std::vector<unsigned> event_family;
     size_t cursor = 0;
     double root_log_likelihood = 0;
     bool impossible = false;
@@ -81,7 +86,8 @@ public:
         const std::vector<double>& epoch_boundaries = {},
         size_t base_epochs = 0, const std::vector<double>& base_epoch_boundaries = {},
         std::array<double,2> time_bounds = {0, std::numeric_limits<double>::infinity()},
-        bool even_tree_indices = false, bool truncate_below_time_bound = false);
+        bool even_tree_indices = false, bool truncate_below_time_bound = false, bool fast = false,
+        double split_lower = 0);
     // Append independently selected trees; call set_sizes again before evaluating.
     void append(const tsk_treeseq_t&, const std::vector<double>&,
         const std::vector<int>& populations, int admixed, int outgroup,
@@ -115,10 +121,16 @@ public:
     size_t bytes() const;
     size_t tree_count() const { return trees_.size(); }
     size_t scenario_count() const;
+    size_t compact_count() const;
     const std::vector<double>& sizes() const { return sizes_; }
     const std::vector<double>& base_sizes() const { return base_sizes_; }
     const std::vector<double>& boundaries() const { return boundaries_; }
     const std::vector<double>& base_boundaries() const { return base_boundaries_; }
+    bool moving_split() const { return split_lower_>0; }
+    double split() const { return current_split_; }
+    double split_lower() const { return split_lower_; }
+    void set_split(double split);
+    std::vector<double> split_candidates(double time) const;
     double split2() const { return split2_; }
     double migration_limit() const { return has_outgroup_ ? split2_ : split1_; }
     bool has_outgroup() const { return has_outgroup_; }
@@ -129,12 +141,16 @@ private:
     std::vector<double> cuts_, base_cuts_;
     size_t resident_bytes_ = 0;
     size_t threads_ = 0;
-    double base_size_, split2_, split1_;
+    double base_size_, split2_, split1_; // split1_ is the cache ceiling.
+    double split_lower_, current_split_;
     std::array<double,2> time_bounds_{};
     int admixed_index_ = 0, outgroup_index_ = 1;
     bool has_outgroup_ = false;
     bool linear_rates_ = false;
     bool truncate_below_time_bound_ = false;
+    bool fast_ = false;
+    double compact_tree(const TreeCache&, size_t boundary, double t, double p,
+                        Sufficient* result, double weight) const;
     bool split_base_ = false, split_ghost_ = false;
     void set_profile(const std::vector<double>& base_left,const std::vector<double>& base_right,
         const std::vector<double>& ghost_left,const std::vector<double>& ghost_right,

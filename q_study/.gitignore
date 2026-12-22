@@ -1,0 +1,9 @@
+__pycache__/
+*.csv
+*.tsv
+*.log
+*.npz
+*.pdf
+*.png
+*.txt
+/log

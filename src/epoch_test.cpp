@@ -19,6 +19,67 @@ int main(){try{
     for(size_t i=0;i<edges.size();++i)for(auto [parent,child]:edges[i])check(tsk_edge_table_add_row(&tables.edges,i,i+1,parent,child,nullptr,0));
     check(tsk_table_collection_sort(&tables,nullptr,0));tsk_treeseq_t ts{};check(tsk_treeseq_init(&ts,&tables,TSK_TS_INIT_BUILD_INDEXES));
     std::vector<double> p={500,1000,2000,0.2,0.5,0.5,10000,12000,9000};std::vector<int> pops={0,0,0,0,1,1};
+    // The dynamic cache is built once up to 3200. Independently rebuild
+    // the exact ensemble at each S, clipping the profiles at S.
+    size_t split_checks=0;
+    for(bool truncate:{false,true}) {
+        auto cfg=p;cfg[2]=3200;
+        epochfit::Ensemble moving(ts,cfg,std::vector<int>(6),0,1,2,0,0,{},
+            {0,700,3200},2,{0,1100,3200},{100,2600},false,truncate,true,250);
+        moving.set_sizes({6500,18000},{12000,5500});
+        moving.set_threads(2);
+        for(double split:{3200.,250.,1300.,std::nextafter(700.,0.),700.,std::nextafter(700.,900.),
+                          1100.,3000.,std::nextafter(3000.,0.),1500.,560.,2100.,400.,301.}) {
+            moving.set_split(split);
+            cfg[2]=split;
+            auto grid=[&](double cut) {
+                std::vector<double> v{0};
+                if(cut<split)v.push_back(cut);
+                v.push_back(split);return v;
+            };
+            auto g=grid(700),a=grid(1100);
+            epochfit::Ensemble fixed(ts,cfg,std::vector<int>(6),0,1,g.size()-1,0,0,{},g,
+                a.size()-1,a,{100,std::nextafter(split,0.)},false,truncate);
+            auto base=moving.base_sizes(),ghost=moving.sizes();
+            base.resize(a.size()-1);ghost.resize(g.size()-1);
+            fixed.set_sizes(base,ghost);
+            for(double time:{100.,300.,400.,700.,1100.,std::min(2600.,std::nextafter(split,0.))}) {
+                if(time>=split)continue;
+                for(double prob:{0.,.03,.5,1.}) {
+                    auto ref=fixed.expectation(time,prob),v=moving.expectation(time,prob);
+                    close(ref.log_likelihood,moving.evaluate(time,prob));
+                    close(ref.log_likelihood,v.log_likelihood);
+                    auto check_stats=[](const auto& reference,const auto& actual) {
+                        for(size_t i=0;i<actual.size();++i)
+                            close(i<reference.size()?reference[i]:0.,actual[i],1e-7);
+                    };
+                    check_stats(ref.base_exposure,v.base_exposure);
+                    check_stats(ref.base_coalescences,v.base_coalescences);
+                    check_stats(ref.exposure,v.exposure);
+                    check_stats(ref.coalescences,v.coalescences);
+                    ++split_checks;
+                }
+            }
+        }
+        bool rejected=false;
+        try {moving.evaluate(moving.split(),.2);}catch(const std::invalid_argument&){rejected=true;}
+        require(rejected,"migration equal to split accepted");
+        moving.set_threads(1);
+        moving.set_split(1500);
+        epochfit::FitOptions opt;
+        opt.iterations=3;opt.max_evaluations=20;opt.restarts=2;
+        opt.time_bounds={100,2600};opt.probability_bounds={.01,.5};
+        double previous=-INFINITY;
+        opt.iteration=[&](size_t,double ll,const auto& state,double) {
+            require(state.time<state.split && state.split>=250 && state.split<=3200,"invalid fitted split");
+            close(moving.split(),state.split);
+            close(moving.evaluate(state.time,state.probability),ll);
+            require(ll>=previous,"dynamic ECME decrease");
+            previous=ll;
+        };
+        epochfit::fit(moving,{500,.2,moving.sizes(),moving.base_sizes()},opt);
+    }
+    std::cout<<"Passed "<<split_checks<<" dynamic split likelihood and E-step comparisons\n";
     treellh::TreeEnsemble legacy(ts,p,pops,0,1);legacy.build();
     size_t comparisons=0;
     for(size_t bins:{size_t(1),size_t(4),size_t(7)}){
@@ -556,7 +617,88 @@ int main(){try{
     epochfit::Ensemble wide_counts(ts,p,std::vector<int>(256,0),0,1,2,
         0,0,{}, {},0,{}, {50,50});
     require(std::isfinite(wide_counts.evaluate(50,0.2)),"two-byte count cache gave nonfinite likelihood");
+    // More than 63 split lineages must not enter the bitmask/cache path.
+    p[2]=192.5;
+    epochfit::Ensemble huge(ts,p,std::vector<int>(256,0),0,1,1,0,1,{}, {},0,{}, {190,192},false,true,true);
+    require(huge.compact_count()==1 && huge.bytes()<1024*1024,"64-family compact cache");
+    auto large=huge.expectation(191.5,.1);
+    close(large.log_likelihood,huge.evaluate(191.5,.1));
+    close(large.coalescences[0]+large.base_coalescences[0],2.);
     tsk_treeseq_free(&ts);tsk_table_collection_free(&tables);
-    std::cout<<"Passed "<<comparisons<<" constant-N comparisons, two-population score derivatives, M-step and ECME monotonicity, memory guard\n";
+
+    // Nine families. Events at 400 and 700 also test epoch edges,
+    // a simultaneous event, the lower cutoff and exact migration ties.
+    check(tsk_table_collection_init(&tables,0));tables.sequence_length=1;
+    auto node=[&](double time) {
+        auto id=tsk_node_table_add_row(&tables.nodes,time==0?TSK_NODE_IS_SAMPLE:0,time,
+            TSK_NULL,TSK_NULL,nullptr,0);
+        check(id);return id;
+    };
+    auto join=[&](int a,int b,double time) {
+        auto u=node(time);
+        for(int v:{a,b})check(tsk_edge_table_add_row(&tables.edges,0,1,u,v,nullptr,0));
+        return u;
+    };
+    for(int i=0;i<18;++i)node(0);
+    int root=join(0,1,100);
+    for(int i=1;i<9;++i) {
+        int sub=join(2*i,2*i+1,i==7?700.:100.*(i+1));
+        root=join(root,sub,1100+100*i);
+    }
+    check(tsk_table_collection_sort(&tables,nullptr,0));
+    check(tsk_treeseq_init(&ts,&tables,TSK_TS_INIT_BUILD_INDEXES));
+    p={500,950,1000,0.2,0.5,0.5,10000,12000,9000};
+    for(bool truncate:{false,true}) {
+        auto model=[&](bool fast) {
+            return epochfit::Ensemble(ts,p,std::vector<int>(18),0,1,2,0,0,{},
+                {0,400,1000},3,{0,250,700,1000},{100,990},false,truncate,fast);
+        };
+        auto exact=model(false),fast=model(true);
+        require(fast.compact_count()==1 && fast.bytes()<exact.bytes(),"compact cache not used");
+        for(double scale:{1.,1.4}) {
+            for(auto* model:{&exact,&fast})
+                model->set_sizes({8500,11000,15000*scale},{20000,13000*scale});
+            for(double time:{100.,399.9,400.,400.1,700.,875.,990.})
+                for(double prob:{0.,.02,.15,.5,1.}) {
+                    auto ref=exact.expectation(time,prob),v=fast.expectation(time,prob);
+                    close(v.log_likelihood,fast.evaluate(time,prob),1e-10);
+                    close(v.log_likelihood,ref.log_likelihood,2e-6);
+                    auto compare=[&](const auto& a,const auto& b) {
+                        for(size_t i=0;i<a.size();++i)
+                            close(a[i],b[i],2e-5*std::max(1.,std::abs(a[i])));
+                    };
+                    compare(ref.exposure,v.exposure);compare(ref.coalescences,v.coalescences);
+                    compare(ref.base_exposure,v.base_exposure);
+                    compare(ref.base_coalescences,v.base_coalescences);
+                }
+        }
+        // Large interaction scale triggers the bounded exact fallback.
+        for(auto* model:{&exact,&fast})model->set_sizes({100,100,100},{150,150});
+        close(exact.evaluate(200,.2),fast.expectation(200,.2).log_likelihood);
+    }
+    // Cross both simultaneous events at 700, switching the number of
+    // Fourier variables. Above 1200 the frontier shrinks to eight bits.
+    {
+        auto cfg=p;cfg[2]=1350;
+        epochfit::Ensemble moving(ts,cfg,std::vector<int>(18),0,1,1,0,0,{},
+            {},0,{}, {200,1200},false,false,true,600);
+        moving.set_sizes({8500},{14500});
+        for(double split:{1350.,900.,700.,std::nextafter(700.,0.),750.,1200.,680.}) {
+            cfg[2]=split;
+            moving.set_split(split);
+            epochfit::Ensemble fixed(ts,cfg,std::vector<int>(18),0,1,1);
+            fixed.set_sizes({8500},{14500});
+            for(double t:{200.,700.,875.})if(t<split) {
+                auto a=fixed.expectation(t,.15),b=moving.expectation(t,.15);
+                close(a.log_likelihood,b.log_likelihood,2e-6);
+                close(a.exposure[0],b.exposure[0],2e-3);
+                close(a.coalescences[0],b.coalescences[0],1e-6);
+                close(a.base_exposure[0],b.base_exposure[0],2e-3);
+                close(a.base_coalescences[0],b.base_coalescences[0],1e-6);
+            }
+        }
+    }
+    tsk_treeseq_free(&ts);tsk_table_collection_free(&tables);
+    std::cout<<"Passed "<<comparisons<<" constant-N comparisons, two-population score derivatives, M-step and ECME monotonicity, memory guard, compact Fourier moments and 64 split lineages\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

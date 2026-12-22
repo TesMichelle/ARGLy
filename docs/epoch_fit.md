@@ -1,5 +1,113 @@
 # Piecewise population sizes: independent ECME module
 
+## Experimental fast mode
+
+Add `--fast` to `argly-epoch-fit` to opt in. The default exact ECME
+implementation and the ratio CLI are unchanged. For example, from the project root:
+
+```sh
+build/argly-epoch-fit --fast \
+  --input test_data/split_constant__m5_ori_seed1_A_only.trees \
+  --sample-population "$(python3 -c 'print(",".join(["0"]*200))')" \
+  --params 1400,3200,4000,0.1,0.5,0.5,10000,12000,10000 \
+  --tree-num 12 --time-bounds 800,2300 --prob-bounds 0.001,0.5 \
+  --threads 4 --restarts 4 --maxeval 80 --iterations 60 --output fast.tsv
+```
+
+This example chooses split times for a computational comparison. They are
+not the generating parameters of this dataset. Choose times for your own
+demography. The output columns and units are unchanged. The log reports how
+many trees use compact storage. The cached scenario count includes a single
+all-base record per compact tree.
+
+- Requires admixed samples only. Supports constant N or separate fixed step
+  grids, raw-count or manual boundaries, shared grids, fixed population
+  sizes, `--truncate-below-time-bound`, `--evaluate-only` and batch inputs.
+- Linear rates, movable cuts, expected-balance pilot grids and kernel output
+  are unsupported. The C++ derivative and event-mass APIs require exact mode.
+- Fewer than nine lineages at split use the regular exact cache. Larger trees
+  keep the lineage of origin of each coalescence, interval totals and the
+  all-base tail. No colouring table is built for these trees. The cache
+  limit covers resident cache arrays. Scratch matrices require additional
+  O(m²) space per worker for m split lineages.
+- Each query builds a quadratic log density from the structured intervals.
+  It integrates two principal directions by Gauss-Hermite quadrature
+  (19 by 9 or 39 by 17 nodes) and retains products of up to two residual
+  edge factors. The diagonal is absorbed exactly into the linear terms.
+  The E-step integrates first and second posterior bit moments with those
+  same corrections. It accumulates expected counts and unordered pair
+  exposure separately for each population and epoch. Events at migration
+  are assigned to the all-base tail, and epochs retain the (left,right] rule.
+  At p=0 or 1 only the corresponding deterministic colouring contributes.
+- A large leading eigenvalue (>8) on a compact tree with at most 16 lines,
+  or an unstable quadrature mass on such a tree, triggers a bounded exact
+  sum for that query. Invalid probabilities or an unstable integral beyond
+  the fallback limit can stop the run. There is no certified error tolerance.
+  Strong interactions (especially small sizes) can degrade accuracy.
+  The convergence criterion is applied to the approximate likelihood.
+
+Compare against exact mode on a tractable subset. Evaluate both modes at the
+same T, p and epoch sizes to isolate approximation error from optimizer
+variation. For this check preserve the ancestral N in `--params` and pass
+the fitted sizes through `--base-sizes` and `--ghost-sizes`. Inspect the
+expected coalescence counts and size bounds in the profile, especially for
+the ghost population. A converged run can still have weak information on N.
+
+## Estimating the population split
+
+Use `--fast --split-bounds LO,HI` to fit the divergence time jointly with
+migration time, admixture proportion and the selected population sizes.
+Without `--split-bounds`, split1 remains fixed. For example:
+
+```sh
+build/argly-epoch-fit --fast --split-bounds 3000,5000 \
+  --input test_data/split_constant__m5_ori_seed1_A_only.trees \
+  --sample-population "$(python3 -c 'print(",".join(["0"]*200))')" \
+  --params 1400,300,4000,0.1,0.5,0.5,10000,12000,10000 \
+  --time-bounds 800,2300 --prob-bounds 0.001,0.5 \
+  --tree-num 12 --threads 4 --restarts 2 --maxeval 50 --iterations 100 \
+  --output joint.tsv
+```
+
+These example bounds exercise the code on a small subset. Use plausible
+bounds for the population history being studied. All times are generations
+before the present. The third entry of `--params` now supplies the initial
+split, which must be in [LO,HI] with LO positive. The initial admixture
+time must be strictly younger. The seventh entry is the fixed ancestral
+diploid size and the default starting base size. Supply `--base-sizes` to
+choose a different initial base profile.
+
+- Grids are built once to HI. Explicit boundaries must end at HI, even
+  when starting below HI. Raw diagnostics and quantiles use this full range.
+  At each trial split S, the ancestor applies on (S,infinity). The base
+  statistics stop at S and the ghost statistics cover only (T_adm,S].
+  An event exactly at S is structured. An event at T_adm is all-base.
+  The epoch table retains the original grid. Wholly older epochs have
+  status `above_split`, zero statistics and an unused size. Partially
+  covered epochs only accumulate over their active part.
+- The upper migration bound must be below HI. The two search ranges can
+  overlap. For each S the optimizer restricts T_adm to the feasible part
+  of its interval below S. Omitted migration bounds allow 0 <= T_adm < S.
+  Fix T_adm and p with equal lower and upper bounds, and use
+  `--fixed-base --fixed-ghost` to fit S alone.
+- The iteration TSV adds `T_split` after `improvement`. With
+  `--evaluate-only` this is the supplied starting split. To recheck with
+  the ordinary fixed-split evaluator, use the fitted split in `--params`,
+  preserve ancestral N and clip the grids and fitted size arrays at S.
+- The cache stores the branching order from HI. Each descending event
+  gives one child a new index. A candidate S determines the active index
+  range and the owner of every later event toward the present. This
+  avoids rebuilding trees or storing a colouring table for every split.
+  Below nine active lineages the conditional sum is exact. Otherwise
+  the usual fast approximation and its fallback rules apply.
+- NLopt searches the free coordinates jointly. After the restart budget,
+  the routine checks the feasible split extremes and both sides of nearby
+  event or epoch boundaries, then refines a free p at the winning times
+  with a golden-section search and endpoint checks. These additional
+  evaluations are outside `--maxeval`. This is a local refinement, not
+  exhaustive search over every event. Compare starts, boundary hits and
+  alternative solutions before interpreting a converged result.
+
 `argly-epoch-fit` is a separate executable and C++ module. Its likelihood
 cache and ECME loop are separate from the original tree cache and fit modes.
 It reuses `Scenario_Computer`'s tree-classification helpers and NLopt. The

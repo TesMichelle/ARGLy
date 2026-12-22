@@ -215,6 +215,14 @@ time grow exponentially with the number of free lineages at split1.
 
 ## Finding the maximum
 
+For admixed-only trees with many lineages at split, try the experimental
+[ECME --fast mode](docs/epoch_fit.md#experimental-fast-mode). It approximates
+the likelihood and posterior statistics using Fourier quadrature, with a
+compact cache from nine split lineages onward. Ordinary ECME remains exact.
+Add [`--split-bounds LO,HI`](docs/epoch_fit.md#estimating-the-population-split)
+with `--fast` to estimate split1 jointly with migration and population sizes.
+Use the third parameter as the starting split and end both grids at HI.
+
 For the separate epoch ECME estimator, see
 [the independent epoch ECME module](docs/epoch_fit.md). It estimates one constant
 size for each population by default; `--base-epochs` and `--ghost-epochs` select

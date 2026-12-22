@@ -83,6 +83,8 @@ void help() {
         "--truncate-below-time-bound: ignore tree likelihood and N statistics at times <= LO\n"
         "  defaults: [0,split2) with outgroup, [0,split1) without; [0.000001,0.999999], [100,10000000]\n"
         "--iterations K (30) --restarts K (10 random starts per migration search)\n"
+        "--split-bounds LO,HI: fit split1 with --fast. Grids end at HI, --params gives initial split1\n"
+        "--fast: experimental compact Fourier ECME for admixed-only fixed epochs\n"
         "--threads K (automatic by default; 1 runs tree loops serially)\n"
         "--linear-rates: fit 1/(2N(t)) linearly within each epoch (separate endpoint sizes)\n"
         "--movable-cuts: fit two constant sizes and one movable cut inside each epoch\n"
@@ -119,11 +121,12 @@ int main(int argc,char** argv) {
         double kernel_bandwidth=0;size_t kernel_points=201;
         bool kernel_bandwidth_specified=false,kernel_points_specified=false;
         bool evaluate=false,has_time_bounds=false,fit_base=true,fit_base_requested=false,fixed_base_requested=false;
-        bool truncate_below_time_bound=false;
+        bool truncate_below_time_bound=false,fast=false;
         bool separate_epochs_requested=false,epoch_boundaries_requested=false;
         bool base_epochs_requested=false,ghost_epochs_requested=false,balance_requested=false;
         bool base_boundaries_requested=false,ghost_boundaries_requested=false;
         std::string balance="count";
+        std::optional<std::array<double,2>> split_bounds;
         epochfit::FitOptions options;
         for(int i=1;i<argc;++i) {
             std::string arg=argv[i];
@@ -179,6 +182,8 @@ int main(int argc,char** argv) {
             else if(arg=="--outgroup-index")outgroup=std::stoi(value());
             else if(arg=="--cache-limit-mb")memory_limit=std::stod(value());
             else if(arg=="--time-bounds") {options.time_bounds=bounds();has_time_bounds=true;}
+            else if(arg=="--split-bounds")split_bounds=bounds();
+            else if(arg=="--fast")fast=true;
             else if(arg=="--truncate-below-time-bound")truncate_below_time_bound=true;
             else if(arg=="--prob-bounds")options.probability_bounds=bounds();
             else if(arg=="--N-bounds") {auto b=bounds();options.min_size=b[0];options.max_size=b[1];}
@@ -187,6 +192,16 @@ int main(int argc,char** argv) {
         }
         if(p.size()!=9 || populations.empty())
             throw std::invalid_argument("require --params (9 values) and --sample-population");
+        const double initial_split=p[2];
+        if(split_bounds) {
+            auto [lo,hi]=*split_bounds;
+            if(!fast || !(0<lo && lo<=initial_split && initial_split<=hi && p[0]<initial_split))
+                throw std::invalid_argument("--split-bounds requires --fast, 0 < LO <= initial split1 <= HI and T_adm < split1");
+            p[2]=hi; // fixed grid and cache ceiling, not the current split
+        }
+        if(fast && (options.linear_rates || options.movable_cuts || options.base_movable_cuts
+                    || balance=="expected" || !kernel_output.empty()))
+            throw std::invalid_argument("--fast requires fixed step epochs, count balance and no kernel output");
         if(truncate_below_time_bound && (!has_time_bounds || !(options.time_bounds[0]>0)))
             throw std::invalid_argument("--truncate-below-time-bound requires --time-bounds LO,HI with LO > 0");
         if((!input.empty())==(sim_count!=0) || (!input.empty() && !path.empty()))
@@ -361,7 +376,7 @@ int main(int argc,char** argv) {
                 if(i==0)pooled.emplace(next,p,populations,admixed,outgroup,epochs,
                     file_tree_limit(i),memory_limit,progress(i),ghost_boundaries,
                     base_epochs,base_boundaries,options.time_bounds,even_tree_indices,
-                    truncate_below_time_bound);
+                    truncate_below_time_bound,fast,split_bounds?(*split_bounds)[0]:0.);
                 else pooled->append(next,p,populations,admixed,outgroup,
                     file_tree_limit(i),memory_limit,progress(i),even_tree_indices);
                 const auto part=epochfit::raw_epoch_statistics(
@@ -376,8 +391,13 @@ int main(int argc,char** argv) {
                     }
             });
         auto& ensemble=*pooled;
+        if(split_bounds) {
+            ensemble.set_split(initial_split);
+            std::cerr<<"Joint split search ["<<(*split_bounds)[0]<<", "<<p[2]<<"], initial split="
+                     <<initial_split<<", fixed ancestral N="<<p[6]<<'\n';
+        }
         std::cerr<<"Cache built: selected trees="<<ensemble.tree_count()
-            <<" scenarios="<<ensemble.scenario_count()
+            <<(fast?" cached scenarios=":" scenarios=")<<ensemble.scenario_count()
             <<" resident arrays="<<ensemble.bytes()/(1024.*1024.)
             <<" MiB; current RSS="<<current_rss()<<" MiB; peak RSS="<<rss()<<" MiB\n";
         ensemble.set_threads(threads);
@@ -399,8 +419,11 @@ int main(int argc,char** argv) {
         else if(options.base_movable_cuts)ensemble.set_split_base_sizes(
             initial_base,initial_base_right,initial_base_cuts,initial_sizes);
         else ensemble.set_sizes(initial_base,initial_sizes);
+        if(split_bounds)std::cerr<<"Experimental --fast: dynamic split cache, exact sum below 9 lines, Fourier otherwise.\n";
+        else if(fast)std::cerr<<"Experimental --fast: "<<ensemble.compact_count()<<" compact trees (>=9 split lines), "
+            <<"approximate Fourier likelihood and E-step, remaining trees exact.\n";
         std::cerr<<"Cache ready: selected trees="<<ensemble.tree_count()
-            <<" scenarios="<<ensemble.scenario_count()
+            <<(fast?" cached scenarios=":" scenarios=")<<ensemble.scenario_count()
             <<" resident arrays="<<ensemble.bytes()/(1024.*1024.)
             <<" MiB; current RSS="<<current_rss()<<" MiB; peak RSS="<<rss()<<" MiB; seconds="
             <<std::chrono::duration<double>(Clock::now()-start).count()<<'\n';
@@ -446,6 +469,7 @@ int main(int argc,char** argv) {
         std::cerr<<"Idealized variance uses N0^2/expected_C (SD=N0/sqrt(expected_C)); "
             <<"it is not a confidence interval and ignores latent-colouring and tree dependence.\n";
         out<<"iteration\tlog_llh\tT_adm\tp\timprovement";
+        if(split_bounds)out<<"\tT_split";
         for(size_t e=0;e<base_epochs;++e) {
             out<<((options.linear_rates || options.movable_cuts || options.base_movable_cuts)
                 ?"\tNbase_left_":"\tNbase_")<<e;
@@ -461,6 +485,7 @@ int main(int argc,char** argv) {
         out<<'\n';
         options.iteration=[&](size_t it,double llh,const epochfit::Parameters& state,double gain){
             out<<it<<'\t'<<llh<<'\t'<<state.time<<'\t'<<state.probability<<'\t'<<gain;
+            if(split_bounds)out<<'\t'<<state.split;
             for(size_t e=0;e<state.base_sizes.size();++e) {
                 out<<'\t'<<state.base_sizes[e];
                 if(options.linear_rates || options.movable_cuts || options.base_movable_cuts)
@@ -474,6 +499,7 @@ int main(int argc,char** argv) {
             }
             out<<'\n';out.flush();
             std::cerr<<"ECME "<<it<<": log_llh="<<llh<<" improvement="<<gain<<" T_adm="<<state.time<<" p="<<state.probability;
+            if(split_bounds)std::cerr<<" T_split="<<state.split;
             std::cerr<<" Nbase=";for(double n:state.base_sizes)std::cerr<<n<<',';
             if(options.linear_rates || options.movable_cuts || options.base_movable_cuts) {std::cerr<<" Nbase_right=";
                 for(double n:state.base_right_sizes)std::cerr<<n<<',';}
@@ -490,6 +516,7 @@ int main(int argc,char** argv) {
                     <<options.restarts<<" restarts, best="<<best<<'\n';
         };
         epochfit::Parameters state{p[0],p[3],initial_sizes,initial_base};
+        if(split_bounds)state.split=initial_split;
         if(options.linear_rates || options.movable_cuts || options.base_movable_cuts) {
             if(!options.base_movable_cuts)state.ghost_right_sizes=initial_ghost_right;
             state.base_right_sizes=initial_base_right;
@@ -510,7 +537,8 @@ int main(int argc,char** argv) {
             const auto expected=ensemble.expectation(state.time,state.probability);
             auto ghost_status=[&](size_t e) {
                 std::string status="active";
-                if(ensemble.boundaries()[e+1]<=state.time)status="below_migration";
+                if(split_bounds && ensemble.boundaries()[e]>=state.split)status="above_split";
+                else if(ensemble.boundaries()[e+1]<=state.time)status="below_migration";
                 else if(!options.fit_ghost)status="fixed";
                 else if(expected.exposure[e]==0 && expected.coalescences[e]==0)status="no_information";
                 else if(state.ghost_sizes[e]==options.max_size
@@ -523,7 +551,8 @@ int main(int argc,char** argv) {
             };
             auto base_status=[&](size_t e) {
                 std::string status="active";
-                if(!options.fit_base)status="fixed";
+                if(split_bounds && ensemble.base_boundaries()[e]>=state.split)status="above_split";
+                else if(!options.fit_base)status="fixed";
                 else if(expected.base_exposure[e]==0 && expected.base_coalescences[e]==0)status="no_information";
                 else if(state.base_sizes[e]==options.max_size
                     || ((options.linear_rates || options.movable_cuts || options.base_movable_cuts)

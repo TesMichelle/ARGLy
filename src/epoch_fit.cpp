@@ -19,6 +19,13 @@ FitResult fit(Ensemble& ensemble, Parameters p, const FitOptions& options) {
         || !(pb[0]>=0 && pb[0]<=pb[1] && pb[1]<=1)) throw std::invalid_argument("invalid time/probability bounds");
     if(p.time<tb[0] || p.time>tb[1] || p.probability<pb[0] || p.probability>pb[1])
         throw std::invalid_argument("starting time/probability outside fit bounds");
+    const bool moving=ensemble.moving_split();
+    const double split_min=moving?std::max(ensemble.split_lower(),std::nextafter(tb[0],ensemble.migration_limit())):0.;
+    const double split_max=moving?ensemble.migration_limit():0.;
+    if(moving) {
+        p.split=ensemble.split();
+        if(!(p.time<p.split))throw std::invalid_argument("starting migration must precede split");
+    }
     for(double n:p.ghost_sizes) if(n<options.min_size || n>options.max_size) throw std::invalid_argument("starting N outside fit bounds");
     for(double n:p.base_sizes) if(n<options.min_size || n>options.max_size) throw std::invalid_argument("starting base N outside fit bounds");
     if((options.linear_rates && (options.movable_cuts || options.base_movable_cuts))
@@ -196,28 +203,40 @@ FitResult fit(Ensemble& ensemble, Parameters p, const FitOptions& options) {
             Ensemble& ensemble;
             const FitOptions& options;
             size_t iteration, calls=0;
-            std::array<double,2> lo,hi,point;
+            std::array<double,3> lo,hi,point;
             std::vector<size_t> active;
             double best;
             static double objective(const std::vector<double>& x,std::vector<double>&,void* ptr) {
                 auto& c=*static_cast<Context*>(ptr);
                 auto point=c.point;
-                for(size_t j=0;j<x.size();++j) {size_t i=c.active[j];point[i]=c.lo[i]+x[j]*(c.hi[i]-c.lo[i]);}
+                for(size_t j=0;j<x.size();++j) {
+                    const size_t i=c.active[j];
+                    point[i]=c.lo[i]+x[j]*(c.hi[i]-c.lo[i]);
+                }
+                if(c.ensemble.moving_split()) {
+                    // Map the unit box to the feasible triangle T_adm < S.
+                    point[2]=std::clamp(point[2],c.lo[2],c.hi[2]);
+                    c.ensemble.set_split(point[2]);
+                    const double upper=std::min(c.hi[0],std::nextafter(point[2],0.));
+                    if(c.hi[0]>c.lo[0])
+                        point[0]=std::clamp(c.lo[0]+x[0]*(upper-c.lo[0]),c.lo[0],upper);
+                }
                 double value=c.ensemble.evaluate(point[0],point[1]);
                 if(value>c.best) {c.best=value;c.point=point;}
                 ++c.calls;
                 if(c.options.optimizer) c.options.optimizer(c.iteration,c.calls,c.best);
                 return std::isfinite(value)?value:-1e300;
             }
-        } context{ensemble,options,it,0,{tb[0],pb[0]},{tb[1],pb[1]}, {p.time,p.probability},{},current};
+        } context{ensemble,options,it,0,{tb[0],pb[0],split_min},{tb[1],pb[1],split_max},
+                  {p.time,p.probability,p.split},{},current};
         std::vector<double> initial_step;
         double min_epoch=std::numeric_limits<double>::infinity();
         for(const auto* boundaries:{&ensemble.base_boundaries(),&ensemble.boundaries()})
             for(size_t e=1;e<boundaries->size();++e)
                 min_epoch=std::min(min_epoch,(*boundaries)[e]-(*boundaries)[e-1]);
-        for(size_t i=0;i<2;++i) if(context.hi[i]>context.lo[i]) {
+        for(size_t i=0;i<3;++i) if(context.hi[i]>context.lo[i]) {
             context.active.push_back(i);
-            const double natural=i==0?min_epoch/4:0.01;
+            const double natural=i==1?0.01:min_epoch/4;
             initial_step.push_back(std::clamp(natural/(context.hi[i]-context.lo[i]),1e-5,0.05));
         }
         if(!context.active.empty()) {
@@ -236,9 +255,46 @@ FitResult fit(Ensemble& ensemble, Parameters p, const FitOptions& options) {
             }
         }
         p.time=context.point[0];p.probability=context.point[1];current=context.best;
+        if(moving) {
+            p.split=context.point[2];
+            ensemble.set_split(p.split);
+            if(split_max>split_min) {
+                for(double candidate:ensemble.split_candidates(p.time)) {
+                    if(candidate==p.split)continue;
+                    ensemble.set_split(candidate);
+                    const double value=ensemble.evaluate(p.time,p.probability);
+                    if(value>current){p.split=candidate;current=value;}
+                }
+                ensemble.set_split(p.split);
+            }
+            // Time jumps can end a joint search with a poor continuous
+            // coordinate. Refine p at the winning pair of times, retaining
+            // the incumbent even for a non-unimodal profile.
+            if(pb[0]<pb[1]) {
+                auto trial=[&](double prob) {
+                    const double value=ensemble.evaluate(p.time,prob);
+                    if(value>current){current=value;p.probability=prob;}
+                    return value;
+                };
+                double left=pb[0],right=pb[1];
+                constexpr double phi=0.6180339887498948482;
+                double a=right-phi*(right-left),b=left+phi*(right-left);
+                double fa=trial(a),fb=trial(b);
+                for(int n=0;n<20;++n) {
+                    if(fa<fb) {
+                        left=a;a=b;fa=fb;
+                        b=left+phi*(right-left);fb=trial(b);
+                    } else {
+                        right=b;b=a;fb=fa;
+                        a=right-phi*(right-left);fa=trial(a);
+                    }
+                }
+                trial(pb[0]);trial(pb[1]);
+            }
+        }
         if(!std::isfinite(current) || current<old-1e-8*(1+std::abs(old)))
             throw std::runtime_error("ECME likelihood decreased: numerical/model inconsistency");
-        if(current<old) {p=previous;current=old;apply_sizes();}
+        if(current<old) {p=previous;current=old;if(moving)ensemble.set_split(p.split);apply_sizes();}
         if(options.iteration) options.iteration(it,current,p,current-old);
         result={p,current,it,"iteration_limit"};
         if(current-old<=options.tolerance) {result.status="converged";break;}

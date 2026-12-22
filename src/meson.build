@@ -37,8 +37,8 @@ executable('argly',
 cache_test = executable('cache_test', 'cache_test.cpp', dependencies: [treellh_dep])
 test('likelihood cache', cache_test)
 
-executable('argly-epoch-fit', 'epoch_cli.cpp', 'epoch_model.cpp', 'epoch_fit.cpp',
+executable('argly-epoch-fit', 'epoch_cli.cpp', 'epoch_model.cpp', 'epoch_fast.cpp', 'epoch_fit.cpp',
   dependencies: [treellh_dep, nlopt_dep, threads_dep], include_directories: nlopt_inc, install: true)
-epoch_test = executable('epoch_test', 'epoch_test.cpp', 'epoch_model.cpp', 'epoch_fit.cpp',
+epoch_test = executable('epoch_test', 'epoch_test.cpp', 'epoch_model.cpp', 'epoch_fast.cpp', 'epoch_fit.cpp',
   dependencies: [treellh_dep, nlopt_dep, threads_dep], include_directories: nlopt_inc)
 test('epoch likelihood and ECME', epoch_test)
